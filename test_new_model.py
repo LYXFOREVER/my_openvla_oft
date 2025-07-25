@@ -4,7 +4,7 @@
 
 import pickle
 from experiments.robot.libero.run_libero_eval import GenerateConfig
-from experiments.robot.openvla_utils import get_action_head, get_processor, get_proprio_projector, get_vla, get_vla_action
+from experiments.robot.openvla_utils import get_action_head, get_processor, get_proprio_projector, get_vla_and_vggt, get_vla_action
 from prismatic.vla.constants import NUM_ACTIONS_CHUNK, PROPRIO_DIM
 
 # Instantiate config (see class GenerateConfig in experiments/robot/libero/run_libero_eval.py for definitions)
@@ -22,16 +22,11 @@ cfg = GenerateConfig(
     unnorm_key = "libero_spatial_no_noops",
 )
 
-# Load OpenVLA-OFT policy and inputs processor
-vla = get_vla(cfg)
+# Load OpenVLA-OFT policy and inputs processor and vggt
+vla, processor, action_head, proprio_projector = get_vla_and_vggt(cfg)
 vla.to("cuda")
-processor = get_processor(cfg)
-
-# Load MLP action head to generate continuous actions (via L1 regression)
-action_head = get_action_head(cfg, llm_dim=vla.llm_dim)
-
-# Load proprio projector to map proprio to language embedding space
-proprio_projector = get_proprio_projector(cfg, llm_dim=vla.llm_dim, proprio_dim=PROPRIO_DIM)
+action_head.to("cuda")
+proprio_projector.to("cuda")
 
 # Load sample observation:
 #   observation (dict): {

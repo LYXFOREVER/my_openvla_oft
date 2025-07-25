@@ -291,7 +291,9 @@ def get_vla(cfg: Any) -> torch.nn.Module:
         load_in_8bit=cfg.load_in_8bit,
         load_in_4bit=cfg.load_in_4bit,
         low_cpu_mem_usage=True,
-        trust_remote_code=True,
+        # 应该是下面这一行导致了下载代码
+        #trust_remote_code=True,
+        trust_remote_code=False,
     )
     #print("get_vla   vla为：",vla)
     print("vla的获取已经完成了")
@@ -379,6 +381,142 @@ def get_vla_v2(cfg: Any) -> torch.nn.Module:
     _load_dataset_stats(vla, cfg.pretrained_checkpoint)
 
     return vla
+
+def get_vla_v3(cfg: Any) -> torch.nn.Module:
+    """
+    尝试把vla和vggt在同一个文件夹里面读取出来
+    Load and initialize the VLA model from checkpoint.
+
+    Args:
+        cfg: Configuration object
+
+    Returns:
+        torch.nn.Module: The initialized VLA model
+    """
+    print("Instantiating pretrained VLA policy...")
+
+    # If loading a locally stored pretrained checkpoint, check whether config or model files
+    # need to be synced so that any changes the user makes to the VLA modeling code will
+    # actually go into effect
+    # If loading a pretrained checkpoint from Hugging Face Hub, we just assume that the policy
+    # will be used as is, with its original modeling logic
+    if not model_is_on_hf_hub(cfg.pretrained_checkpoint):
+        # Register OpenVLA model to HF Auto Classes (not needed if the model is on HF Hub)
+        # 把模型类和配置类对应起来。模型类就是建立模型结构，决定模型如何读取，保存参数的类，配置类就是保存超参数的类
+        # 其实这一段代码不会执行，因为"moojink/openvla-7b-oft-finetuned-libero-spatial"这个东西在huggingface上面
+        print("###################我要配置配置类与模型类了")
+        AutoConfig.register("openvla", OpenVLAConfig)
+        AutoImageProcessor.register(OpenVLAConfig, PrismaticImageProcessor)
+        AutoProcessor.register(OpenVLAConfig, PrismaticProcessor)
+        AutoModelForVision2Seq.register(OpenVLAConfig, OpenVLAForActionPrediction)
+
+        # Update config.json and sync model files
+        update_auto_map(cfg.pretrained_checkpoint)
+        check_model_logic_mismatch(cfg.pretrained_checkpoint)
+    print("开始vla的获取")
+    # Load the model
+    vla = AutoModelForVision2Seq.from_pretrained(
+        cfg.pretrained_checkpoint,
+        # attn_implementation="flash_attention_2",
+        torch_dtype=torch.bfloat16,
+        load_in_8bit=cfg.load_in_8bit,
+        load_in_4bit=cfg.load_in_4bit,
+        low_cpu_mem_usage=True,
+        trust_remote_code=True,
+    )
+    #print("get_vla   vla为：",vla)
+    print("vla的获取已经完成了")
+
+    # If using FiLM, wrap the vision backbone to allow for infusion of language inputs
+    if cfg.use_film:
+        vla = _apply_film_to_vla(vla, cfg)
+
+    # Set number of images in model input
+    vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
+
+    vla.vision_backbone.vggt_featurizer = VGGT.from_pretrained(cfg.pretrained_checkpoint)
+    vla.vision_backbone.vggt_featurizer.forward = vla.vision_backbone.vggt_featurizer.forward_v2
+
+    vla.eval()
+
+    # Move model to device if not using quantization
+    # 这个版本的代码先不在这个环节移动模型
+    #if not cfg.load_in_8bit and not cfg.load_in_4bit:
+    #    vla = vla.to(DEVICE)
+
+    # Load dataset stats for action normalization
+    _load_dataset_stats(vla, cfg.pretrained_checkpoint)
+
+    return vla
+
+def get_vla_and_vggt(cfg: Any) -> torch.nn.Module:
+    """
+    专门为读取分开在两个文件夹里面的vla与vggt准备的函数,一口气把带有vggt的vla,processor,action_head与proprio_projector都读取出来
+    Load and initialize the VLA model from checkpoint.
+
+    Args:
+        cfg: Configuration object
+
+    Returns:
+        torch.nn.Module: The initialized VLA model
+    """
+    print("Instantiating pretrained VLA policy...")
+
+    # If loading a locally stored pretrained checkpoint, check whether config or model files
+    # need to be synced so that any changes the user makes to the VLA modeling code will
+    # actually go into effect
+    # If loading a pretrained checkpoint from Hugging Face Hub, we just assume that the policy
+    # will be used as is, with its original modeling logic
+    openvla_oft_vggt_path = cfg.pretrained_checkpoint
+    openvla_oft_path = os.path.join(openvla_oft_vggt_path, "openvla_oft")
+    openvla_oft_action_head_path = os.path.join(openvla_oft_path, "action_head.pt")
+    openvla_oft_proprio_projector_path = os.path.join(openvla_oft_path, "proprio_projector.pt")
+    vggt_path = os.path.join(openvla_oft_vggt_path,"vggt")
+    print("开始vla的获取")
+    # Load the model
+    vla = AutoModelForVision2Seq.from_pretrained(
+        openvla_oft_path,
+        # attn_implementation="flash_attention_2",
+        torch_dtype=torch.bfloat16,
+        load_in_8bit=cfg.load_in_8bit,
+        load_in_4bit=cfg.load_in_4bit,
+        low_cpu_mem_usage=True,
+        trust_remote_code=True,
+    )
+    #print("get_vla   vla为：",vla)
+    print("vla的获取已经完成了")
+
+    # If using FiLM, wrap the vision backbone to allow for infusion of language inputs
+    if cfg.use_film:
+        vla = _apply_film_to_vla(vla, cfg)
+
+    # Set number of images in model input
+    vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
+
+    # 设置好vla的vggt部分
+    vla.vision_backbone.vggt_featurizer = VGGT.from_pretrained(vggt_path)
+    vla.vision_backbone.vggt_featurizer.forward = vla.vision_backbone.vggt_featurizer.forward_v2
+
+    vla.eval()
+
+    # Move model to device if not using quantization
+    # 这个版本的代码先不在这个环节移动模型
+    #if not cfg.load_in_8bit and not cfg.load_in_4bit:
+    #    vla = vla.to(DEVICE)
+
+    # Load dataset stats for action normalization
+    _load_dataset_stats(vla, openvla_oft_path)
+    # 获取processor
+    processor = AutoProcessor.from_pretrained(openvla_oft_path, trust_remote_code=True)
+
+    # 获取action_head
+    action_head = get_action_head_for_openvla_oft_vggt(openvla_oft_action_head_path, llm_dim=vla.llm_dim)
+
+    # 获取proprio_projector
+    from prismatic.vla.constants import PROPRIO_DIM
+    proprio_projector = get_proprio_projector_for_openvla_oft_vggt(openvla_oft_proprio_projector_path, llm_dim=vla.llm_dim, proprio_dim=PROPRIO_DIM)
+
+    return vla, processor, action_head, proprio_projector
 
 
 def _apply_film_to_vla(vla: torch.nn.Module, cfg: Any) -> torch.nn.Module:
@@ -507,6 +645,32 @@ def get_proprio_projector(cfg: Any, llm_dim: int, proprio_dim: int) -> ProprioPr
 
     return proprio_projector
 
+def get_proprio_projector_for_openvla_oft_vggt(path:str , llm_dim: int, proprio_dim: int) -> ProprioProjector:
+    """
+    这里的path就直接是proprio_projector的路径
+    Get proprioception projector for the VLA model.
+
+    Args:
+        cfg: Configuration object with model parameters
+        llm_dim: Dimension of the language model
+        proprio_dim: Dimension of proprioception data
+
+    Returns:
+        ProprioProjector: The initialized proprio projector
+    """
+    # Initialize projector and move to device
+    proprio_projector = ProprioProjector(
+        llm_dim=llm_dim,
+        proprio_dim=proprio_dim,
+    )
+    proprio_projector = proprio_projector.to(torch.bfloat16)
+    proprio_projector.eval()
+
+    checkpoint_path = path
+    state_dict = load_component_state_dict(checkpoint_path)
+    proprio_projector.load_state_dict(state_dict)
+
+    return proprio_projector
 
 def get_noisy_action_projector(cfg: Any, llm_dim: int) -> NoisyActionProjector:
     """
@@ -580,12 +744,42 @@ def get_action_head(cfg: Any, llm_dim: int) -> Union[L1RegressionActionHead, Dif
         action_head_path = hf_hub_download(
             repo_id=cfg.pretrained_checkpoint, filename=model_path_to_action_head_name[cfg.pretrained_checkpoint]
         )
+        print("action_head_path为:",action_head_path)
         state_dict = load_component_state_dict(action_head_path)
         action_head.load_state_dict(state_dict)
     else:
         checkpoint_path = find_checkpoint_file(cfg.pretrained_checkpoint, "action_head")
         state_dict = load_component_state_dict(checkpoint_path)
         action_head.load_state_dict(state_dict)
+
+    return action_head
+
+def get_action_head_for_openvla_oft_vggt(path: str, llm_dim: int) -> L1RegressionActionHead:
+    """
+    为openvla_oft_vggt混合模型准备的获取.path就是action_head.pt的路径
+    Get action head for continuous value prediction.
+
+    Args:
+        cfg: Configuration object with model parameters
+        llm_dim: Dimension of the language model
+
+    Returns:
+        Union[L1RegressionActionHead, DiffusionActionHead]: The initialized action head
+
+    Raises:
+        AssertionError: If both L1 regression and diffusion are specified
+    """
+    # Initialize appropriate action head based on configuration
+    action_head = L1RegressionActionHead(input_dim=llm_dim, hidden_dim=llm_dim, action_dim=ACTION_DIM)
+    
+
+    action_head = action_head.to(torch.bfloat16).to(DEVICE)
+    action_head.eval()
+
+    
+    checkpoint_path = path
+    state_dict = load_component_state_dict(checkpoint_path)
+    action_head.load_state_dict(state_dict)
 
     return action_head
 

@@ -53,8 +53,22 @@ for act in actions:
 
 
 # 尝试保存这个奇怪的模型
-vla.save_pretrained("/data7/Users/lyx/.cache/huggingface/hub/models--openvla-oft-vggt")
-processor.save_pretrained("/data7/Users/lyx/.cache/huggingface/hub/models--openvla-oft-vggt")
+import os
+import torch
+openvla_oft_vggt_path = "/data7/Users/lyx/.cache/huggingface/hub/models--openvla-oft-vggt"
+openvla_oft_path = os.path.join(openvla_oft_vggt_path, "openvla_oft")
+openvla_oft_action_head_path = os.path.join(openvla_oft_path, "action_head.pt")
+openvla_oft_proprio_projector_path = os.path.join(openvla_oft_path, "proprio_projector.pt")
+vggt_path = os.path.join(openvla_oft_vggt_path,"vggt")
+# 保存openvla_oft的骨干
+vla.save_pretrained(openvla_oft_path)
+processor.save_pretrained(openvla_oft_path)
+# 保存openvla_oft的action head, proprio_projector
+torch.save(action_head.state_dict(), openvla_oft_action_head_path)
+torch.save(proprio_projector.state_dict(), openvla_oft_proprio_projector_path)
+# 单独保存vggt
+vla.vision_backbone.vggt_featurizer.save_pretrained(vggt_path)
+
 
 # 下面这两种都没有保存在safetensors里面，都是保存在pt文件了。具体保存在哪里了也不知道，好像是在远程下载的
 #action_head.save_pretrained("/data7/Users/lyx/.cache/huggingface/hub/models--openvla-oft-vggt")

@@ -20,6 +20,22 @@ import transformers
 from timm.models.vision_transformer import LayerScale
 from transformers import AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import ModelOutput
+from accelerate import init_empty_weights
+
+import sys
+import os
+
+# 定义 aggregator.py 文件的完整路径
+aggregator_path = "/data7/Users/lyx/.cache/huggingface/modules/transformers_modules/moojink/openvla-7b-oft-finetuned-libero-spatial/6d0231af0e48c5985f1ff86908f4674b84bc049b/aggregator.py"
+
+# 获取 aggregator.py 文件所在目录的路径
+aggregator_dir = os.path.dirname(aggregator_path)
+
+# 将该目录添加到 sys.path
+if aggregator_dir not in sys.path:
+    sys.path.append(aggregator_dir)
+
+from vggt.vggt.models.vggt import VGGT
 
 from prismatic.training.train_utils import (
     get_current_action_mask,
@@ -88,19 +104,22 @@ class PrismaticVisionBackbone(nn.Module):
             timm_model_ids: List of TIMM model IDs to use for each backbone
             timm_override_act_layers: List of activation layer overrides for each backbone
         """
+        print("222222222")
         super().__init__()
         self.use_fused_vision_backbone = use_fused_vision_backbone
         self.num_images_in_input = 1  # Default value, can be overridden later
 
+        # 25-7-17修改 要加backbone所以修改了数字
         # Validate number of (fused) vision backbones
-        if len(timm_model_ids) > 2:
-            raise ValueError("Prismatic models only support up to 2 (fused) vision backbones!")
+        if len(timm_model_ids) > 3:
+            raise ValueError("Prismatic models only support up to 3 (fused) vision backbones!")
 
         # Create primary featurizer
         self.featurizer = self._create_featurizer(
             model_id=timm_model_ids[0], img_size=image_sizes[0], act_layer=timm_override_act_layers[0]
         )
         self.embed_dim = self.featurizer.embed_dim
+        print("self.featurizer.embed_dim为:",self.featurizer.embed_dim)
 
         # Create secondary featurizer if using fused backbone
         if self.use_fused_vision_backbone:
@@ -108,6 +127,13 @@ class PrismaticVisionBackbone(nn.Module):
                 model_id=timm_model_ids[1], img_size=image_sizes[1], act_layer=timm_override_act_layers[1]
             )
             self.embed_dim += self.fused_featurizer.embed_dim
+            print("self.fused_featurizer.embed_dim为:",self.fused_featurizer.embed_dim)
+
+            # 加上vggt
+            self.vggt_featurizer = self._create_featurizer(
+                model_id=timm_model_ids[2], img_size=image_sizes[2], act_layer=timm_override_act_layers[2]
+            )
+            #self.embed_dim += 1
 
         # Patch LayerScale modules for HF compatibility
         self._patch_layer_scales()
@@ -124,18 +150,32 @@ class PrismaticVisionBackbone(nn.Module):
         Returns:
             A configured featurizer model
         """
-        featurizer = timm.create_model(
-            model_id,
-            pretrained=False,
-            num_classes=0,
-            img_size=img_size,
-            act_layer=act_layer,
-        )
+        if model_id == "hf-hub:facebook/VGGT-1B@main":
+            #pass
+            #vggt = VGGT.from_pretrained("/data7/Users/lyx/.cache/huggingface/hub/models--facebook--VGGT-1B/snapshots/860abec7937da0a4c03c41d3c269c366e82abdf9")
+            #with init_empty_weights():
+            #    vggt = VGGT().to("cuda")
+            #import traceback
+            #print("".join(traceback.format_stack(limit=9)))
+            #for name, param in vggt.named_parameters():
+            #    print(name, param.is_meta)
+            #featurizer = vggt
+            featurizer = None
+        else:
+            featurizer = timm.create_model(
+                model_id,
+                pretrained=False,
+                num_classes=0,
+                img_size=img_size,
+                act_layer=act_layer,
+            )
+            #print("featurizer具体是个什么东西?:",featurizer)
 
-        # Monkey-patch the forward function to extract the second-to-last layer features
-        num_blocks = len(featurizer.blocks)
-        featurizer.forward = unpack_tuple(partial(featurizer.get_intermediate_layers, n={num_blocks - 2}))
+            # Monkey-patch the forward function to extract the second-to-last layer features
+            num_blocks = len(featurizer.blocks)
+            featurizer.forward = unpack_tuple(partial(featurizer.get_intermediate_layers, n={num_blocks - 2}))
 
+        print("对于输入model_id:",model_id,"create featurizer的返回对象为:",type(featurizer))
         return featurizer
 
     def _patch_layer_scales(self) -> None:
@@ -193,6 +233,7 @@ class PrismaticVisionBackbone(nn.Module):
         Args:
             pixel_values (torch.Tensor): Pixels for input image(s), (B, C, H, W).
         """
+        print("我在PrismaticVisionBackbone的forward里面，输入的pixel形状为:",pixel_values.shape)
         if self.num_images_in_input == 1:
             if not self.use_fused_vision_backbone:
                 return self.featurizer(pixel_values)
@@ -207,17 +248,29 @@ class PrismaticVisionBackbone(nn.Module):
             assert self.use_fused_vision_backbone, "Multi-image inputs require using fused backbone!"
 
             # Split `pixel_values` into individual images (each with 6 channels: 3 for SigLIP + 3 for DINOv2)
-            images = torch.split(pixel_values, [6] * self.num_images_in_input, dim=1)
+
+            # NOTE:25-7-16修改，因为要加一个vision encoder，这里要改成3个image
+            #images = torch.split(pixel_values, [6] * self.num_images_in_input, dim=1)
+            images = torch.split(pixel_values, [9] * self.num_images_in_input, dim=1)
 
             # Process each image and collect patches
             all_patches = []
             for img in images:
                 # Split each image further into two stacks of channels (each with 3 channels)
-                img_regular, img_fused = torch.split(img, [3, 3], dim=1)
-
+                #img_regular, img_fused = torch.split(img, [3, 3], dim=1)
+                img_regular, img_fused, img_vggt = torch.split(img, [3, 3, 3], dim=1)
+                print("将要进入vggt 的agresstor的形状是:",img_vggt.shape)
+                img_vggt = img_vggt.unsqueeze(1)
+                print("修改之后形状为:", img_vggt.shape)
                 # Get patches from both SigLIP and DINOv2 vision transformers
                 patches = self.featurizer(img_regular)
                 patches_fused = self.fused_featurizer(img_fused)
+                print("得到的特征如下形状:")
+                print(patches.shape)
+                print(patches_fused.shape)
+                # 加上vggt的vision encoder
+                patches_vggt = self.vggt_featurizer(img_vggt)
+                print("vggt得到的结果如下:",patches_vggt.shape)
 
                 # Concatenate SigLIP and DINOv2 patches along the hidden dimension
                 combined_patches = torch.cat([patches, patches_fused], dim=2)
@@ -444,6 +497,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             patch_features = self.vision_backbone(pixel_values)  # (bsz, 256 * num_images, D)
 
         # Project patch embeddings into language embedding space
+        print("self.vision_backbone返回的patch_features形状为:",patch_features.shape)
         return self.projector(patch_features)
 
     def _process_proprio_features(self, projected_patch_embeddings, proprio, proprio_projector):
@@ -804,6 +858,8 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         noisy_action_projector,
     ):
         """Run diffusion-based action prediction"""
+        # Set diffusion timestep values
+        action_head.noise_scheduler.set_timesteps(action_head.num_diffusion_steps)
         # Clone embedding for reuse in each timestep
         orig_projected_patch_embeddings = projected_patch_embeddings.clone()
         curr_noisy_actions = noise
@@ -1001,6 +1057,8 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
 
         # Process vision features
         projected_patch_embeddings = self._process_vision_features(pixel_values, language_embeddings, use_film)
+        print("predict_action函数中projected_patch_embeddings（转译成token之后）格式为:")
+        print(projected_patch_embeddings.shape)
 
         # Add proprioceptive features if provided
         use_proprio = proprio_projector is not None and proprio is not None
