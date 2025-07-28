@@ -6,9 +6,10 @@ from prismatic.vla.constants import NUM_ACTIONS_CHUNK, PROPRIO_DIM
 # Instantiate config (see class GenerateConfig in experiments/robot/libero/run_libero_eval.py for definitions)
 cfg = GenerateConfig(
     pretrained_checkpoint = "moojink/openvla-7b-oft-finetuned-libero-spatial",
+    #pretrained_checkpoint = "/data7/Users/lyx/.cache/huggingface/hub/models--moojink--openvla-7b-oft-finetuned-libero-spatial/snapshots/6d0231af0e48c5985f1ff86908f4674b84bc049b",
     use_l1_regression = True,
     use_diffusion = False,
-    use_film = False,
+    use_film = True,
     num_images_in_input = 2,
     use_proprio = True,
     load_in_8bit = False,

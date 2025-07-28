@@ -225,6 +225,8 @@ class PrismaticVisionBackbone(nn.Module):
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """
+        25-7-28更新
+        把3个vision encoder的输出特征分别输出，便于后续处理
         Implements the forward pass for the vision backbone.
 
         If `self.use_fused_vision_backbone == True`, uses both SigLIP and DINOv2 transformers to extract visual features
@@ -254,7 +256,12 @@ class PrismaticVisionBackbone(nn.Module):
             images = torch.split(pixel_values, [9] * self.num_images_in_input, dim=1)
 
             # Process each image and collect patches
-            all_patches = []
+            #all_patches = []
+            # vggt的特征列表，用来测试模型
+            vggt_patches_list = []
+            # 25-7-28更新,siplip与dino的特征列表
+            sip_patchs_list = []
+            dino_patchs_list = []
             for img in images:
                 # Split each image further into two stacks of channels (each with 3 channels)
                 #img_regular, img_fused = torch.split(img, [3, 3], dim=1)
@@ -271,13 +278,18 @@ class PrismaticVisionBackbone(nn.Module):
                 # 加上vggt的vision encoder
                 patches_vggt = self.vggt_featurizer(img_vggt)
                 print("vggt得到的结果如下:",patches_vggt.shape)
+                vggt_patches_list.append(patches_vggt)
+                sip_patchs_list.append(patches)
+                dino_patchs_list.append(patches_fused)
 
                 # Concatenate SigLIP and DINOv2 patches along the hidden dimension
-                combined_patches = torch.cat([patches, patches_fused], dim=2)
-                all_patches.append(combined_patches)
+                #combined_patches = torch.cat([patches, patches_fused], dim=2)
+                #print("Concatenate SigLIP and DINOv2 patches along the hidden dimension之后:",combined_patches.shape)
+                #all_patches.append(combined_patches)
 
             # Concatenate all patches along the patch dimension
-            return torch.cat(all_patches, dim=1)
+            #return torch.cat(all_patches, dim=1), vggt_patches_list
+            return sip_patchs_list, dino_patchs_list, vggt_patches_list
 
 
 # === Prismatic Projector (nn.Module) Definitions ===
@@ -313,6 +325,36 @@ class PrismaticProjector(nn.Module):
             projected_features = self.fc3(projected_features)
 
         return projected_features
+
+class VggtProjector(nn.Module):
+    """
+    为vggt准备的转义层，会将vggt输出的[1, 1, 256, 224, 224]转变成[1, 256, 1024]
+    """
+    def __init__(self, in_channels=1, out_channels=256, out_len=1024):
+        super().__init__()
+        # 每个 block：通道翻倍，空间减半
+        self.backbone = nn.Sequential(
+            nn.Conv3d(in_channels, 16, 3, stride=2, padding=1),  # [B,16,128,112,112]
+            nn.ReLU(inplace=True),
+            nn.Conv3d(16, 32, 3, stride=2, padding=1),            # [B,32,64,56,56]
+            nn.ReLU(inplace=True),
+            nn.Conv3d(32, 64, 3, stride=2, padding=1),            # [B,64,32,28,28]
+            nn.ReLU(inplace=True),
+            nn.Conv3d(64, 128, 3, stride=2, padding=1),           # [B,128,16,14,14]
+            nn.ReLU(inplace=True),
+        )
+        # 全局平均池化：把空间压成 1×1×1，保留通道
+        self.global_pool = nn.AdaptiveAvgPool3d(1)               # [B,128,1,1,1]
+        # 线性层把通道从 128 → 256，长度从 1 → 1024
+        self.proj = nn.Linear(128, out_channels * out_len)
+
+    def forward(self, x):
+        x = self.backbone(x)          # [B,128,16,14,14]
+        x = self.global_pool(x)       # [B,128,1,1,1]
+        x = x.flatten(1)              # [B,128]
+        x = self.proj(x)              # [B,256*1024]
+        x = x.view(x.size(0), 256, 1024)
+        return x
 
 
 # === Main HF Class Definitions ===
@@ -400,6 +442,10 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             vision_dim=self.vision_backbone.embed_dim,
             llm_dim=config.text_config.hidden_size,
         )
+
+        # Create Vggt Projector
+        #self.vggt_projector = VggtProjector()
+        self.vggt_projector = None
 
         # Instantiate LLM Backbone
         self.language_model = AutoModelForCausalLM.from_config(
@@ -492,13 +538,27 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         """Process vision features with optional FiLM conditioning"""
         if use_film:
             # FiLM: Infuse language inputs into visual features
-            patch_features = self.vision_backbone(pixel_values, language_embeddings)  # (bsz, 256 * num_images, D)
+            sip_features, dino_features, vggt_features = self.vision_backbone(pixel_values, language_embeddings)  # (bsz, 256 * num_images, D)
         else:
-            patch_features = self.vision_backbone(pixel_values)  # (bsz, 256 * num_images, D)
+            sip_features, dino_features, vggt_features = self.vision_backbone(pixel_values)  # (bsz, 256 * num_images, D)
 
+        # 首先处理vggt的features,将视觉特征压缩
+        for i in range(len(vggt_features)):
+            vggt_features[i] = self.vggt_projector(vggt_features[i])
+        # 将dino,vggt的特征组合到一起
+        dino_vggt_features = []
+        target_dtype = next(self.projector.parameters()).dtype   # bfloat16
+        for dino_patch, vggt_patch in zip(dino_features, vggt_features):
+            dino_patch = dino_patch.to(target_dtype)
+            vggt_patch = vggt_patch.to(target_dtype)
+            combined_patch = torch.cat([dino_patch, vggt_patch], dim=2)
+            dino_vggt_features.append(combined_patch)
+        dino_vggt_features = torch.cat(dino_vggt_features, dim=1)
+        target_dtype = next(self.projector.parameters()).dtype
+        print("projector模型的类型是:",target_dtype)
+        
         # Project patch embeddings into language embedding space
-        print("self.vision_backbone返回的patch_features形状为:",patch_features.shape)
-        return self.projector(patch_features)
+        return self.projector(dino_vggt_features)
 
     def _process_proprio_features(self, projected_patch_embeddings, proprio, proprio_projector):
         """Process proprioceptive features and append to vision features"""
@@ -1054,6 +1114,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         language_embeddings = input_embeddings[~all_actions_mask].reshape(
             input_embeddings.shape[0], -1, input_embeddings.shape[2]
         )
+        # 这个language_embeddings就是参与了Film的text token，接下来就是处理它
 
         # Process vision features
         projected_patch_embeddings = self._process_vision_features(pixel_values, language_embeddings, use_film)

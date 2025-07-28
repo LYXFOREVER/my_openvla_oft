@@ -22,7 +22,7 @@ from transformers import AutoConfig, AutoImageProcessor, AutoModelForVision2Seq,
 json_numpy.patch()
 
 from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
-from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
+from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction, VggtProjector
 from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
 from prismatic.models.action_heads import DiffusionActionHead, L1RegressionActionHead
 from prismatic.models.film_vit_wrapper import FiLMedPrismaticVisionBackbone
@@ -291,9 +291,8 @@ def get_vla(cfg: Any) -> torch.nn.Module:
         load_in_8bit=cfg.load_in_8bit,
         load_in_4bit=cfg.load_in_4bit,
         low_cpu_mem_usage=True,
-        # 应该是下面这一行导致了下载代码
-        #trust_remote_code=True,
-        trust_remote_code=False,
+        trust_remote_code=True,
+        #trust_remote_code=False,
     )
     #print("get_vla   vla为：",vla)
     print("vla的获取已经完成了")
@@ -310,139 +309,6 @@ def get_vla(cfg: Any) -> torch.nn.Module:
     # Move model to device if not using quantization
     if not cfg.load_in_8bit and not cfg.load_in_4bit:
         vla = vla.to(DEVICE)
-
-    # Load dataset stats for action normalization
-    _load_dataset_stats(vla, cfg.pretrained_checkpoint)
-
-    return vla
-
-def get_vla_v2(cfg: Any) -> torch.nn.Module:
-    """
-    Load and initialize the VLA model from checkpoint.
-
-    Args:
-        cfg: Configuration object
-
-    Returns:
-        torch.nn.Module: The initialized VLA model
-    """
-    print("Instantiating pretrained VLA policy...")
-
-    # If loading a locally stored pretrained checkpoint, check whether config or model files
-    # need to be synced so that any changes the user makes to the VLA modeling code will
-    # actually go into effect
-    # If loading a pretrained checkpoint from Hugging Face Hub, we just assume that the policy
-    # will be used as is, with its original modeling logic
-    if not model_is_on_hf_hub(cfg.pretrained_checkpoint):
-        # Register OpenVLA model to HF Auto Classes (not needed if the model is on HF Hub)
-        # 把模型类和配置类对应起来。模型类就是建立模型结构，决定模型如何读取，保存参数的类，配置类就是保存超参数的类
-        # 其实这一段代码不会执行，因为"moojink/openvla-7b-oft-finetuned-libero-spatial"这个东西在huggingface上面
-        print("###################我要配置配置类与模型类了")
-        AutoConfig.register("openvla", OpenVLAConfig)
-        AutoImageProcessor.register(OpenVLAConfig, PrismaticImageProcessor)
-        AutoProcessor.register(OpenVLAConfig, PrismaticProcessor)
-        AutoModelForVision2Seq.register(OpenVLAConfig, OpenVLAForActionPrediction)
-
-        # Update config.json and sync model files
-        update_auto_map(cfg.pretrained_checkpoint)
-        check_model_logic_mismatch(cfg.pretrained_checkpoint)
-    print("开始vla的获取")
-    # Load the model
-    vla = AutoModelForVision2Seq.from_pretrained(
-        cfg.pretrained_checkpoint,
-        # attn_implementation="flash_attention_2",
-        torch_dtype=torch.bfloat16,
-        load_in_8bit=cfg.load_in_8bit,
-        load_in_4bit=cfg.load_in_4bit,
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
-    #print("get_vla   vla为：",vla)
-    print("vla的获取已经完成了")
-
-    # If using FiLM, wrap the vision backbone to allow for infusion of language inputs
-    if cfg.use_film:
-        vla = _apply_film_to_vla(vla, cfg)
-
-    # Set number of images in model input
-    vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
-
-    vla.vision_backbone.vggt_featurizer = VGGT.from_pretrained("/data7/Users/lyx/.cache/huggingface/hub/models--facebook--VGGT-1B/snapshots/860abec7937da0a4c03c41d3c269c366e82abdf9")
-    vla.vision_backbone.vggt_featurizer.forward = vla.vision_backbone.vggt_featurizer.forward_v2
-
-    vla.eval()
-
-    # Move model to device if not using quantization
-    # 这个版本的代码先不在这个环节移动模型
-    #if not cfg.load_in_8bit and not cfg.load_in_4bit:
-    #    vla = vla.to(DEVICE)
-
-    # Load dataset stats for action normalization
-    _load_dataset_stats(vla, cfg.pretrained_checkpoint)
-
-    return vla
-
-def get_vla_v3(cfg: Any) -> torch.nn.Module:
-    """
-    尝试把vla和vggt在同一个文件夹里面读取出来
-    Load and initialize the VLA model from checkpoint.
-
-    Args:
-        cfg: Configuration object
-
-    Returns:
-        torch.nn.Module: The initialized VLA model
-    """
-    print("Instantiating pretrained VLA policy...")
-
-    # If loading a locally stored pretrained checkpoint, check whether config or model files
-    # need to be synced so that any changes the user makes to the VLA modeling code will
-    # actually go into effect
-    # If loading a pretrained checkpoint from Hugging Face Hub, we just assume that the policy
-    # will be used as is, with its original modeling logic
-    if not model_is_on_hf_hub(cfg.pretrained_checkpoint):
-        # Register OpenVLA model to HF Auto Classes (not needed if the model is on HF Hub)
-        # 把模型类和配置类对应起来。模型类就是建立模型结构，决定模型如何读取，保存参数的类，配置类就是保存超参数的类
-        # 其实这一段代码不会执行，因为"moojink/openvla-7b-oft-finetuned-libero-spatial"这个东西在huggingface上面
-        print("###################我要配置配置类与模型类了")
-        AutoConfig.register("openvla", OpenVLAConfig)
-        AutoImageProcessor.register(OpenVLAConfig, PrismaticImageProcessor)
-        AutoProcessor.register(OpenVLAConfig, PrismaticProcessor)
-        AutoModelForVision2Seq.register(OpenVLAConfig, OpenVLAForActionPrediction)
-
-        # Update config.json and sync model files
-        update_auto_map(cfg.pretrained_checkpoint)
-        check_model_logic_mismatch(cfg.pretrained_checkpoint)
-    print("开始vla的获取")
-    # Load the model
-    vla = AutoModelForVision2Seq.from_pretrained(
-        cfg.pretrained_checkpoint,
-        # attn_implementation="flash_attention_2",
-        torch_dtype=torch.bfloat16,
-        load_in_8bit=cfg.load_in_8bit,
-        load_in_4bit=cfg.load_in_4bit,
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
-    #print("get_vla   vla为：",vla)
-    print("vla的获取已经完成了")
-
-    # If using FiLM, wrap the vision backbone to allow for infusion of language inputs
-    if cfg.use_film:
-        vla = _apply_film_to_vla(vla, cfg)
-
-    # Set number of images in model input
-    vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
-
-    vla.vision_backbone.vggt_featurizer = VGGT.from_pretrained(cfg.pretrained_checkpoint)
-    vla.vision_backbone.vggt_featurizer.forward = vla.vision_backbone.vggt_featurizer.forward_v2
-
-    vla.eval()
-
-    # Move model to device if not using quantization
-    # 这个版本的代码先不在这个环节移动模型
-    #if not cfg.load_in_8bit and not cfg.load_in_4bit:
-    #    vla = vla.to(DEVICE)
 
     # Load dataset stats for action normalization
     _load_dataset_stats(vla, cfg.pretrained_checkpoint)
@@ -472,6 +338,7 @@ def get_vla_and_vggt(cfg: Any) -> torch.nn.Module:
     openvla_oft_action_head_path = os.path.join(openvla_oft_path, "action_head.pt")
     openvla_oft_proprio_projector_path = os.path.join(openvla_oft_path, "proprio_projector.pt")
     vggt_path = os.path.join(openvla_oft_vggt_path,"vggt")
+    vggt_projector_path = os.path.join(vggt_path, "vggt_projector.pt")
     print("开始vla的获取")
     # Load the model
     vla = AutoModelForVision2Seq.from_pretrained(
@@ -481,6 +348,7 @@ def get_vla_and_vggt(cfg: Any) -> torch.nn.Module:
         load_in_8bit=cfg.load_in_8bit,
         load_in_4bit=cfg.load_in_4bit,
         low_cpu_mem_usage=True,
+        local_files_only=True,
         trust_remote_code=True,
     )
     #print("get_vla   vla为：",vla)
@@ -496,6 +364,10 @@ def get_vla_and_vggt(cfg: Any) -> torch.nn.Module:
     # 设置好vla的vggt部分
     vla.vision_backbone.vggt_featurizer = VGGT.from_pretrained(vggt_path)
     vla.vision_backbone.vggt_featurizer.forward = vla.vision_backbone.vggt_featurizer.forward_v2
+
+    # 设置好vla的vggt_projector部分
+    vla.vggt_projector = VggtProjector()
+    vla.vggt_projector.load_state_dict(torch.load(vggt_projector_path))
 
     vla.eval()
 
